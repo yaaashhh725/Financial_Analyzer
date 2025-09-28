@@ -23,6 +23,15 @@ def run(
 
         raw = fetch_stock_data(ticker)
         df  = process_data(raw)
+        if df.empty:
+                    log.warning(f"Insufficient historical data for {ticker} (e.g., recent IPO). Cannot perform analysis.")
+                    # Still save basic info
+                    save_ticker_info(ticker, raw["fundamentals"])
+                    out = {"ticker": ticker, "status": "INSUFFICIENT_DATA", "message": "Not enough trading days for full analysis (e.g., < 200 days for SMA)."}
+                    pathlib.Path(output).write_text(json.dumps(out, indent=2, default=str))
+                    print(f"Analysis for {ticker} skipped due to insufficient data. See {output}.")
+                    return # Exit successfully
+
         crosses = detect_golden_crossover(df)
         death_crosses = detect_death_crossover(df)
 

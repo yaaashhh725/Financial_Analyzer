@@ -1,71 +1,88 @@
-import yfinance as yf, pandas as pd, logging
+import yfinance as yf
+import pandas as pd
+import logging
 from models import PriceBar, Fundamentals
-import numpy as np
 
 log = logging.getLogger(__name__)
 
 def fetch_stock_data(ticker: str) -> dict:
-    log.info(f"Downloading {ticker}")
+    """
+    Fetches 5 years of daily price data and historical quarterly fundamentals.
+    Implements a fallback strategy for missing fundamental data.
+    Validates data using Pydantic models.
+    """
+    log.info(f"Fetching data for ticker: {ticker}")
     t = yf.Ticker(ticker)
-    prices = t.history(period="5y").reset_index()
-    if prices.empty:
-        raise ValueError("No price history")
 
-    # Validate price rows
-    price_records = [
-        PriceBar(
-            date=row.Date.date(),
-            open=round(float(row.Open), 2),
-            high=round(float(row.High), 2),
-            low=round(float(row.Low), 2),
-            close=round(float(row.Close), 2),
-            volume=int(row.Volume),
-        )
-        for row in prices.itertuples()
-    ]
+    # 1. Fetch Price Data
+    prices_df = t.history(period="5y").reset_index()
+    if prices_df.empty:
+        raise ValueError(f"No price history found for ticker: {ticker}")
 
-    book = None
-    # Fundamentals fallback chain
+    price_records = [PriceBar(**row) for index, row in prices_df.iterrows()]
+
+    # 2. Fetch Fundamental Data (with fallback)
+    fundamentals_df = pd.DataFrame()
+    source = "N/A"
     try:
-        q = t.quarterly_balance_sheet
-        if not q.empty and "Stockholders Equity" in q.index:
-            book = float(q.loc["Stockholders Equity"].iloc[0])
-            log.info("Book value from quarterly_balance_sheet")
-
+        qbs = t.quarterly_balance_sheet.T
+        if not qbs.empty and "Stockholders Equity" in qbs.columns:
+            fundamentals_df["stockholders_equity"] = qbs["Stockholders Equity"]
+            source = "quarterly_balance_sheet"
+            log.info(f"Fetched quarterly fundamentals from {source}")
     except Exception as e:
-        log.warning("quarterly_balance_sheet failed: %s", e)
-
-    # Now we try for balance sheet (annual)
-    if book is None:
+        log.warning(f"Could not fetch quarterly balance sheet: {e}. Falling back.")
         try:
-            b = t.balance_sheet
-            if not b.empty and "Stockholders Equity" in b.index:
-                book = float(b.loc["Stockholders Equity"].iloc[0])
-                log.info("Book value from balance_sheet ( annual )")
-        except Exception as e:
-            log.warning("balance_sheet failed: %s", e)
+            bs = t.balance_sheet.T
+            if not bs.empty and "Stockholders Equity" in bs.columns:
+                fundamentals_df["stockholders_equity"] = bs["Stockholders Equity"]
+                source = "annual_balance_sheet"
+                log.info(f"Fetched annual fundamentals from {source}")
+        except Exception as e_annual:
+            log.error(f"Could not fetch annual balance sheet either: {e_annual}")
 
-    # Now we try for balance info
-    if book is None:
-        book = t.info.get("bookValue")
-        if book is not None:
-            book = float(book)
-            log.info("Book value from info['bookValue']")
-        else:
-            log.warning("bookValue missing in t.info")
+    if fundamentals_df.empty:
+        log.warning(f"No balance sheet data found for {ticker}. Ratios will be null.")
+        # Create a dummy dataframe to avoid crashing
+        fundamentals_df = pd.DataFrame(index=prices_df.Date)
+        fundamentals_df['stockholders_equity'] = None
+    
+    # 3. Fetch Shares Outstanding
+    try:
+        qf = t.quarterly_financials.T
+        if not qf.empty and "Shares Outstanding" in qf.columns:
+            fundamentals_df["shares_outstanding"] = qf["Shares Outstanding"]
+        else: # Fallback for shares outstanding
+            shares = t.info.get("sharesOutstanding")
+            if shares:
+                fundamentals_df["shares_outstanding"] = shares
+            else:
+                fundamentals_df["shares_outstanding"] = None
+                log.warning("Could not find shares outstanding data.")
+        # Forward-fill shares data as it changes infrequently
+        fundamentals_df["shares_outstanding"] = fundamentals_df["shares_outstanding"].ffill().bfill()
+    except Exception as e:
+        log.warning(f"Could not fetch quarterly financials for shares outstanding: {e}")
+        fundamentals_df["shares_outstanding"] = t.info.get("sharesOutstanding")
 
-    market_cap = t.info.get("marketCap", None)
-    if market_cap is None:
-        log.warning("marketCap missing in t.info")
 
-    name = t.info.get("longName", None)
-    if name is None:
-        log.warning("longName missing in t.info")
-        name = t.info.get("shortName", None)
-        if name is None:
-            log.warning("shortName also missing in t.info")
-            name = ticker
+    # 4. Fetch metadata for the Ticker table and JSON output
+    info = t.info
+    latest_book_value = None
+    # Check if the column exists and has at least one non-null value
+    if 'stockholders_equity' in fundamentals_df and fundamentals_df['stockholders_equity'].notna().any():
+        raw_value = fundamentals_df['stockholders_equity'].iloc[-1]
+        # Convert np.nan to None, which Pydantic's Optional field accepts
+        latest_book_value = None if pd.isna(raw_value) else raw_value
 
+    fundamentals_summary = Fundamentals(
+        book_value=latest_book_value,
+        market_cap=info.get("marketCap"),
+        name=info.get("longName", ticker)
+    )
 
-    fundamentals = Fundamentals(book_value=book if book else None, market_cap=market_cap, name=name)
-    return {"prices": price_records, "fundamentals": fundamentals}
+    return {
+        "prices": price_records,
+        "fundamentals_df": fundamentals_df,
+        "fundamentals": fundamentals_summary,
+    }
